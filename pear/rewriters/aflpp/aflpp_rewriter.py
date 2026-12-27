@@ -734,9 +734,21 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         for edge in block.outgoing_edges:
             if edge.label.type == gtirb.EdgeType.Branch and edge.label.conditional:
                 target_block = edge.target
-                for sym in target_block.references:
-                    return sym.name
+                # Skip at_end symbols: they label the address just past the
+                # block, so jumping to one would skip the whole target block.
+                # The patch refers to the symbol by name, so it must be unique
+                # (static functions can share a name). references is unordered,
+                # so sort to pick deterministically.
+                names = sorted(sym.name for sym in target_block.references
+                               if not sym.at_end and self._has_unique_name(sym))
+                return names[0] if names else None
         return None
+
+    def _has_unique_name(self, symbol: gtirb.Symbol) -> bool:
+        '''
+        Can patches refer to this symbol by name?
+        '''
+        return all(sym is symbol for sym in symbol.module.symbols_named(symbol.name))
 
     def _is_qualifying_cmp(self, instruction) -> bool:
         '''
