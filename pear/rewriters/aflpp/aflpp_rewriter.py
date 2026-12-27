@@ -1201,6 +1201,8 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         if reg1_64 == 'rsp':
             lines.append("lea rax, [rsp + 0xa0]")
             lines.append("mov QWORD PTR [rsp+16], rax")
+            # reg2 may be rax, so restore its original value before storing it
+            lines.append("mov rax, QWORD PTR [rsp]")
         else:
             lines.append(f"mov QWORD PTR [rsp+16], {reg1_64}")
 
