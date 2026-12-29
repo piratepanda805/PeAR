@@ -1424,6 +1424,7 @@ class AddAFLPlusPlusComparisonFuncPass(Pass):
         self.patch_builders = {
             'strcmp':      self._build_strcmp_patch,
             'memcmp':      self._build_memcmp_patch,
+            'bcmp':        self._build_memcmp_patch,
             'strncmp':     self._build_strncmp_patch,
             'strcasecmp':  self._build_strcasecmp_patch,
             'strncasecmp': self._build_strncasecmp_patch,
@@ -1432,8 +1433,7 @@ class AddAFLPlusPlusComparisonFuncPass(Pass):
     def begin_module(self, module, functions, rewriting_ctx):
         self.decoder = GtirbInstructionDecoder(module.isa)
 
-        target_functions = ('strcmp', 'memcmp', 'strncmp', 'strcasecmp', 'strncasecmp')
-        proxy_blocks = {name: None for name in target_functions}
+        proxy_blocks = {name: None for name in self.patch_builders}
 
         # Find the proxy blocks
         for sym in module.symbols:
