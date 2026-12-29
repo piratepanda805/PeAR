@@ -31,7 +31,7 @@ import gtirb_rewriting._auxdata as _auxdata
 from gtirb_rewriting.scopes import _SpecificLocationScope
 from gtirb_capstone.instructions import GtirbInstructionDecoder
 from capstone.x86_const import (
-    X86_OP_MEM, X86_OP_REG, X86_OP_IMM, X86_REG_RBP, X86_REG_RSP
+    X86_OP_MEM, X86_OP_REG, X86_OP_IMM
 )
 
 from ... import utils
@@ -947,10 +947,16 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         for op in instruction.operands:
             if op.type != X86_OP_MEM:
                 continue
-            if op.mem.base not in (X86_REG_RBP, X86_REG_RSP):
+            # fs/gs relative (thread local) or 32-bit addresses
+            if op.mem.segment != 0 or instruction.addr_size != 8:
                 return None
-            base  = instruction.reg_name(op.mem.base)
+            base  = instruction.reg_name(op.mem.base) if op.mem.base != 0 else None
             index = instruction.reg_name(op.mem.index) if op.mem.index != 0 else None
+            # Without a register, the number in the instruction is the whole address, or its
+            # distance from this instruction (rip). If we have no symbol for it, we can't tell
+            # where that is once code and data move, so don't split.
+            if disp_symbol is None and (base == 'rip' or (base is None and index is None)):
+                return None
             # rsp moves while the patch runs, so its address is computed up front
             if disp_symbol is not None and base == 'rsp':
                 return None
@@ -1051,9 +1057,9 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
             return None
 
         # Pick a scratch register that is not the compared register itself
-        # or the SIB index register
+        # or part of the address
         base, index = mem['base'], mem['index']
-        scratch = next(r for r in ('rax', 'rcx', 'rdx') if r not in (reg_64, index))
+        scratch = next(r for r in ('rax', 'rcx', 'rdx', 'rbx') if r not in (reg_64, base, index))
         scratch_lo, scratch_hi = self._SCRATCH_BYTE_NAMES[scratch]
 
         ptr_reg = None
@@ -1349,7 +1355,7 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         '''
         Get assembly for a mem operand's address (see _get_mem_info) plus an offset
         '''
-        terms = [mem['base']]
+        terms = [mem['base']] if mem['base'] is not None else []
         if mem['index'] is not None:
             terms.append(f"{mem['index']}*{mem['scale']}")
         if mem['symbol'] is not None:
@@ -1411,6 +1417,7 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         'rax': ('al', 'ah'),
         'rcx': ('cl', 'ch'),
         'rdx': ('dl', 'dh'),
+        'rbx': ('bl', 'bh'),
     }
 
 class AddAFLPlusPlusComparisonFuncPass(Pass):
