@@ -218,6 +218,12 @@ class AFLPlusPlusRewriter(Rewriter):
 
         # Rehydrate before main pass
         fresh_mappings = utils.get_codeblock_to_address_mappings(self.ir.modules[0])
+
+        # Addresses given by the user refer to the original layout
+        self.def_fuzz_addr = self._relocate(self.def_fuzz_addr, fresh_mappings)
+        self.pers_mode_addr = self._relocate(self.pers_mode_addr, fresh_mappings)
+        self.shmem_call_addr = self._relocate(self.shmem_call_addr, fresh_mappings)
+
         self.addr_cb_map = OrderedDict((v, k) for k, v in fresh_mappings.items())
 
         # moved from init to avoid reading stale addresses after pre passes run
@@ -246,6 +252,22 @@ class AFLPlusPlusRewriter(Rewriter):
         manager.run(self.ir)
 
         return self.ir
+
+    def _relocate(self, address: Optional[int],
+                  fresh_mappings: OrderedDict[uuid.UUID, int]) -> Optional[int]:
+        '''
+        Translate an address in the original binary to where the pre passes moved it.
+        :param address: address in the original binary, or None
+        :param fresh_mappings: codeblock UUIDs to their addresses after the pre passes
+        :returns: current address, or None if no address was given
+        '''
+        if address is None:
+            return None
+        block_addr = max((a for a in self.addr_cb_map if a <= address), default=None)
+        block = self.addr_cb_map.get(block_addr)
+        assert block in fresh_mappings, f"Could not find code at address {hex(address)}"
+        block_offset = address - block_addr
+        return fresh_mappings[block] + block_offset
 
     def generate(self, output: str, working_dir: str, *args,
                  gen_assembly: Optional[bool]=False,
