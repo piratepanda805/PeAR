@@ -719,20 +719,15 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
 
         # TODO remove instrumentation of comparison for the return value of functions
 
-        # Skip single-byte memory comparisons
-        op_size = self._get_mem_operand_size(cmp)
-        if op_size is not None and op_size <= 1:
+        # Skip single-byte comparisons
+        op_size = self._get_mem_operand_size(cmp) or self._get_reg_operand_size(cmp)
+        if op_size is None or op_size <= 1:
             return None
 
-        # Skip single-byte reg reg comparisons
-        if self._is_cmp_reg_reg(cmp):
-            reg_op_size = self._get_reg_operand_size(cmp)
-            if reg_op_size is not None and reg_op_size <= 1:
-                return None
-
-        # Skip single-byte immediate comparisons
+        # Skip immediates that fit in a byte. Negative ones don't: they are sign
+        # extended, e.g. -1 is FF FF FF FF.
         immediate = self._get_immediate(cmp)
-        if immediate is not None and immediate <= 0xFF:
+        if immediate is not None and 0 <= immediate <= 0xFF:
             return None
 
         # Relocated addresses are symbolic, as they change when code or data moves:
