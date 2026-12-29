@@ -153,7 +153,7 @@ class AFLPlusPlusRewriter(Rewriter):
 
         # cmp and string splitting
         parser.add_argument(
-            '--laf-mode', default=False, action='store_true', required=False,
+            '--laf-mode', '--split-comparisons', default=False, action='store_true', required=False,
             help="Enable comparison instruction and string comparison splitting."
         )
 
