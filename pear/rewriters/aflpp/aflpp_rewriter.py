@@ -1,6 +1,7 @@
 # pyright: reportAttributeAccessIssue=false
 
 import os
+import re
 import json
 import uuid
 import random
@@ -674,8 +675,9 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         Checks if a block contains an interesting cmp and a conditional jump,
         and resolves the jump's taken target to a symbol name.
         :param block: basic block to check
-        :returns: dictionary with keys 'cmp' (instruction), 'jump' (instruction) and
-            'jump_target' (str, symbol name of taken branch target)
+        :returns: dictionary with keys 'cmp' (instruction), 'jump' (instruction),
+            'jump_target' (str, symbol name of taken branch target) and 'disp_symbol'
+            (str, what the displacement of the memory operand refers to, or None)
         '''
         cmp  = None
         jump = None
@@ -711,8 +713,19 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         if immediate is not None and immediate <= 0xFF:
             return None
 
-        # Skip comparisons against symbolic/relocated immediates
-        if immediate is not None and self._has_symbolic_immediate(cmp):
+        # Relocated addresses are symbolic, as they change when code or data moves:
+        #
+        #   cmp dword ptr [rbp + table], edi    (symbolic displacement)
+        #     Split. The patch only reads from this address, so it can refer to
+        #     the table by its symbol (see _fmt_symbol).
+        #
+        #   cmp rax, offset table               (symbolic immediate)
+        #     Skip. The patch would compare with each byte of the address, but
+        #     those aren't known until the binary is linked again.
+        symbolic = self._get_symbolic_operands(cmp)
+        disp_expr = symbolic.pop('disp', None)
+        disp_symbol = self._fmt_symbol(disp_expr) if disp_expr is not None else None
+        if symbolic or (disp_expr is not None and disp_symbol is None):
             return None
 
         taken_target = self._resolve_taken_target(block)
@@ -723,6 +736,7 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
             'cmp':         cmp,
             'jump':        jump,
             'jump_target': taken_target,
+            'disp_symbol': disp_symbol,
         }
 
     def _resolve_taken_target(self, block: gtirb.CodeBlock) -> Optional[str]:
@@ -814,25 +828,24 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         cmp_insn     = block_data['cmp']
         jump_target  = block_data['jump_target']
         jcc_mnemonic = block_data['jump'].mnemonic
+        disp_symbol  = block_data.get('disp_symbol')
 
         if self._is_cmp_mem_reg(cmp_insn) or self._is_cmp_reg_mem(cmp_insn):
-            mem_info = self._get_mem_info(cmp_insn)
+            mem_info = self._get_mem_info(cmp_insn, disp_symbol)
             op_size  = self._get_mem_operand_size(cmp_insn)
             register = self._get_reg_operand(cmp_insn)
             if mem_info is None or op_size is None or register is None:
                 return None
-            return self._build_mem_reg_patch(mem_info['base'], mem_info['disp'], op_size, register,
-                                     jump_target, jcc_mnemonic, cmp_insn,
-                                     index=mem_info['index'], scale=mem_info['scale'])
+            return self._build_mem_reg_patch(mem_info, op_size, register,
+                                             jump_target, jcc_mnemonic, cmp_insn)
 
         elif self._is_cmp_mem_imm(cmp_insn):
-            stack_off = self._get_stack_offset(cmp_insn)
+            mem_info  = self._get_mem_info(cmp_insn, disp_symbol)
             op_size   = self._get_mem_operand_size(cmp_insn)
             immediate = self._get_immediate(cmp_insn)
-            if stack_off is None or op_size is None or immediate is None:
+            if mem_info is None or op_size is None or immediate is None:
                 return None
-            base, disp = stack_off
-            return self._build_mem_imm_patch(base, disp, op_size, immediate,
+            return self._build_mem_imm_patch(mem_info, op_size, immediate,
                                              jump_target, jcc_mnemonic, cmp_insn)
 
         elif self._is_cmp_reg_imm(cmp_insn):
@@ -854,18 +867,6 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
             return self._build_reg_reg_patch(regs[0], regs[1], op_size,
                                             jump_target, jcc_mnemonic, cmp_insn)
 
-        return None
-
-    def _get_stack_offset(self, instruction) -> Optional[tuple[str, int]]:
-        '''
-        Get mem base and displacement from a comparison instruction
-        '''
-        for op in instruction.operands:
-            if op.type == X86_OP_MEM and op.mem.index == 0:
-                if op.mem.base == X86_REG_RBP:
-                    return 'rbp', op.mem.disp
-                if op.mem.base == X86_REG_RSP:
-                    return 'rsp', op.mem.disp
         return None
 
     def _get_mem_operand_size(self, instruction) -> Optional[int]:
@@ -914,55 +915,109 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
             if op.type == X86_OP_REG
         ]
 
-    def _get_mem_info(self, instruction) -> Optional[dict]:
+    def _get_mem_info(self, instruction, disp_symbol: Optional[str] = None) -> Optional[dict]:
         '''
-        Get base, displacement, and index register + scale for a memory operand
+        Get the parts of a memory operand's address
+        :param disp_symbol: what the displacement refers to if it is symbolic (see _fmt_symbol)
+        :returns: dictionary with keys 'base', 'index' (str or None), 'scale', 'disp' (int) and
+            'symbol' (str or None), or None if the patches can't address this operand
         '''
         for op in instruction.operands:
-            if op.type == X86_OP_MEM and op.mem.base in (X86_REG_RBP, X86_REG_RSP):
-                index_reg = None
-                if op.mem.index != 0:
-                    index_reg = instruction.reg_name(op.mem.index)
-                return {
-                    'base': 'rbp' if op.mem.base == X86_REG_RBP else 'rsp',
-                    'disp': op.mem.disp,
-                    'index': index_reg,
-                    'scale': op.mem.scale,
-                }
+            if op.type != X86_OP_MEM:
+                continue
+            if op.mem.base not in (X86_REG_RBP, X86_REG_RSP):
+                return None
+            base  = instruction.reg_name(op.mem.base)
+            index = instruction.reg_name(op.mem.index) if op.mem.index != 0 else None
+            # rsp moves while the patch runs, so its address is computed up front
+            if disp_symbol is not None and base == 'rsp':
+                return None
+            return {
+                'base': base,
+                'index': index,
+                'scale': op.mem.scale,
+                # the symbol stands for the whole displacement
+                'disp': 0 if disp_symbol is not None else op.mem.disp,
+                'symbol': disp_symbol,
+            }
         return None
 
-    def _has_symbolic_immediate(self, instruction) -> bool:
+    def _get_symbolic_operands(self, instruction) -> dict[str, gtirb.SymbolicExpression]:
         '''
-        :returns: True if any byte in the encoding of this instruction keys a symbolic
-        expression. For example the if the immediate is a relocated symbol address, splitting
-        this means we hard code garbage.
+        Find which operands of an instruction are symbolic, e.g. relocated addresses. Their
+        values change when code or data moves, so patches must not hard code them.
+        :returns: symbolic expressions by where they are in the encoding: 'disp' for the
+            displacement, 'other' for anything else (the immediate)
         '''
+        found = {}
         for bi in self.module.byte_intervals:
             if bi.address is None:
                 continue
             if not (bi.address <= instruction.address < bi.address + bi.size):
                 continue
             start = instruction.address - bi.address
-            for offset in range(start, start + instruction.size):
-                if offset in bi.symbolic_expressions:
-                    return True
-        return False
+            for offset in range(instruction.size):
+                expr = bi.symbolic_expressions.get(start + offset)
+                if expr is not None:
+                    is_disp = instruction.disp_size > 0 and offset == instruction.disp_offset
+                    found['disp' if is_disp else 'other'] = expr
+        return found
 
-    def _build_mem_reg_patch(self, base: str, mem_disp: int, op_size: int, register: str,
-                      jump_target: str, jcc_mnemonic: str, cmp_insn,
-                      index: Optional[str] = None, scale: int = 1) -> Optional[Patch]:
+    def _fmt_symbol(self, expr: gtirb.SymbolicExpression) -> Optional[str]:
+        '''
+        Get assembly that refers to a relocated address by name instead of by number.
+
+        For example, the original binary has a table at 0x404020 and this comparison, where
+        rbp is an index into the table and not a frame pointer:
+
+            cmp dword ptr [rbp + 0x404020], edi
+
+        ddisasm works out that 0x404020 is the address of the table, and stores that with
+        the instruction as a symbolic expression (symbol "table", offset 0). We add code and
+        data to the binary, so the table moves, say to 0x405270. The original instruction
+        follows it, because its address is filled in from the symbolic expression when the
+        binary is reassembled.
+
+        A patch is new code that we write as text. If we copy the number into it, it is just
+        a number that nobody updates, and the patch reads whatever is at 0x404020 now:
+
+            cmp byte ptr [rbp + 0x404020], cl
+
+        So we write the symbol, and its address is filled in like that of the original:
+
+            cmp byte ptr [rbp + "table" + 0], cl
+
+        with "table" + 1 for the next byte, and so on. This doesn't depend on what is in the
+        table or how wide its entries are: the size is that of the comparison we replace, so
+        the patch reads exactly the same bytes.
+
+        :param expr: symbolic expression of a memory operand's displacement
+        :returns: e.g. '"table" + 8', or None if we can't refer to the address by name. The
+            comparison must not be split then.
+        '''
+        # Only a plain symbol + offset. Attributes mean that the instruction doesn't use the
+        # symbol's own address, but e.g. that of its GOT entry or a thread local offset.
+        if not isinstance(expr, gtirb.SymAddrConst) or expr.attributes:
+            return None
+        # The symbol must be for something in this binary, and as the assembler looks it up
+        # by name, no other symbol may have the same one.
+        if not isinstance(expr.symbol.referent, gtirb.ByteBlock) or not self._has_unique_name(expr.symbol):
+            return None
+        # Quoted, as names like offset or r8 mean something else in Intel syntax.
+        sign = '-' if expr.offset < 0 else '+'
+        return f'"{expr.symbol.name}" {sign} {abs(expr.offset)}'
+
+    def _build_mem_reg_patch(self, mem: dict, op_size: int, register: str,
+                      jump_target: str, jcc_mnemonic: str, cmp_insn) -> Optional[Patch]:
         '''
         Patch for cmp mem, reg / cmp reg, mem patterns.
         Spill a scratch reg (and pointer reg for rsp relative addressing) below
         red zone instead of push / pop so rsp stays stable.
-        :param base: rbp or rsp
-        :param mem_disp: displacement of mem operand
+        :param mem: mem operand, from _get_mem_info
         :param op_size: size of the mem operand
         :param register: reg operand
         :param jump_target: symbolic name of the conditional jump target
         :param jcc_mnemonic: mnemonic of the conditional jump
-        :param index: SIB index register
-        :param scale: SIB scale
         :returns: a working patch :) or None :(
         '''
         uid      = uuid.uuid4().hex[:8]
@@ -975,24 +1030,13 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
 
         # Pick a scratch register that is not the compared register itself
         # or the SIB index register
-        scratch = next(
-            (r for r in ('rax', 'rcx', 'rdx') if r != reg_64 and (index is None or self._to_64bit(index) != r)),
-            None
-        )
-        if scratch is None:
-            # should not be reachable
-            return None
+        base, index = mem['base'], mem['index']
+        scratch = next(r for r in ('rax', 'rcx', 'rdx') if r not in (reg_64, index))
         scratch_lo, scratch_hi = self._SCRATCH_BYTE_NAMES[scratch]
 
         ptr_reg = None
         if base == 'rsp':
-            ptr_reg = next(
-                (r for r in ('r10', 'r11') if r != reg_64 and (index is None or self._to_64bit(index) != r) and r != scratch),
-                None
-            )
-            if ptr_reg is None:
-                # should not happen
-                return None
+            ptr_reg = next(r for r in ('r10', 'r11', 'r9') if r not in (reg_64, index))
 
         lines = []
 
@@ -1002,14 +1046,7 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         if base == 'rsp':
             lines.append(f"mov QWORD PTR [rsp+8], {ptr_reg}")
             # original_rsp == current rsp + 0x90
-            idx_term = f" + {index}*{scale}" if index else ""
-            if mem_disp == 0:
-                disp_term = ""
-            elif mem_disp > 0:
-                disp_term = f" + {mem_disp}"
-            else:
-                disp_term = f" - {-mem_disp}"
-            lines.append(f"lea {ptr_reg}, [rsp + 0x90{disp_term}{idx_term}]")
+            lines.append(f"lea {ptr_reg}, {self._fmt_addr(mem, 0x90)}")
 
         # get rsp back early if rsp is the operand
         if reg_64 == 'rsp':
@@ -1020,10 +1057,10 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         for idx in range(op_size):
             is_last  = idx == op_size - 1
 
-            if base == 'rbp':
-                addr = self._fmt_stack_addr('rbp', mem_disp + idx, index, scale)
-            else:
+            if base == 'rsp':
                 addr = self._fmt_ptr_addr(ptr_reg, idx)
+            else:
+                addr = self._fmt_addr(mem, idx)
 
             lines.append("")
             # extended registers force a REX prefix, these instructions cannot address
@@ -1052,20 +1089,19 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         if base == 'rsp':
             lines.append(f"mov {ptr_reg}, QWORD PTR [rsp+8]")
         lines.append("lea rsp, [rsp + 0x90]")
-        lines.extend(self._fail_jump(jcc_mnemonic, jump_target, cmp_insn))
+        lines.extend(self._fail_jump(jcc_mnemonic, jump_target, cmp_insn, mem))
 
         lines.append("")
         lines.append(f"{end_lbl}:")
 
         return self._make_patch(lines)
 
-    def _build_mem_imm_patch(self, base: str, mem_disp: int, op_size: int, immediate: int,
+    def _build_mem_imm_patch(self, mem: dict, op_size: int, immediate: int,
                           jump_target: str, jcc_mnemonic: str, cmp_insn) -> Optional[Patch]:
         '''
         Patch for cmp mem, imm patterns.
         No regs get loaded or modified so both operands can be addressed directly
-        :param base: rbp or rsp
-        :param mem_disp: displacement of mem operand
+        :param mem: mem operand, from _get_mem_info
         :param op_size: size of the mem operand
         :param immediate: immediate operand
         :param jump_target: symbolic name of the conditional jump target
@@ -1081,7 +1117,7 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
 
         for idx, byte_val in enumerate(byte_vals):
             is_last = idx == len(byte_vals) - 1
-            addr = self._fmt_stack_addr(base, mem_disp + idx)
+            addr = self._fmt_addr(mem, idx)
 
             lines.append("")
             lines.append(f"cmp BYTE PTR {addr}, 0x{byte_val:02X}")
@@ -1095,7 +1131,7 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
 
         lines.append("")
         lines.append(f"{fail_lbl}:")
-        lines.extend(self._fail_jump(jcc_mnemonic, jump_target, cmp_insn))
+        lines.extend(self._fail_jump(jcc_mnemonic, jump_target, cmp_insn, mem))
 
         lines.append("")
         lines.append(f"{end_lbl}:")
@@ -1255,11 +1291,16 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
 
         return self._make_patch(lines)
 
-    def _fail_jump(self, jcc_mnemonic: str, target: str, cmp_insn) -> str:
+    def _fail_jump(self, jcc_mnemonic: str, target: str, cmp_insn, mem: Optional[dict] = None) -> list[str]:
         '''
         Get jump instruction that would go to the fail target.
+        :param mem: mem operand of cmp_insn if it has one, from _get_mem_info
         '''
-        out = [f"cmp {cmp_insn.op_str}"]
+        ops = cmp_insn.op_str
+        if mem is not None and mem['symbol'] is not None:
+            # op_str has the original address
+            ops = re.sub(r'\[.*\]', lambda _: self._fmt_addr(mem), ops)
+        out = [f"cmp {ops}"]
         if jcc_mnemonic in ('jne', 'jnz'):
             out.append(f"jne {target}")
         return out
@@ -1282,16 +1323,17 @@ class AddAFLPlusPlusComparisonInsPass(Pass):
         )
 
     @staticmethod
-    def _fmt_stack_addr(base_reg: str, disp: int, index: Optional[str] = None, scale: int = 1) -> str:
-        if disp == 0:
-            disp_term = ""
-        elif disp > 0:
-            disp_term = f" + {disp}"
-        else:
-            disp_term = f" - {-disp}"
-        if index is not None:
-            return f"[{base_reg}{disp_term} + {index}*{scale}]"
-        return f"[{base_reg}{disp_term}]"
+    def _fmt_addr(mem: dict, offset: int = 0) -> str:
+        '''
+        Get assembly for a mem operand's address (see _get_mem_info) plus an offset
+        '''
+        terms = [mem['base']]
+        if mem['index'] is not None:
+            terms.append(f"{mem['index']}*{mem['scale']}")
+        if mem['symbol'] is not None:
+            terms.append(mem['symbol'])
+        disp = mem['disp'] + offset
+        return f"[{' + '.join(terms)} {'-' if disp < 0 else '+'} {abs(disp)}]"
 
     @staticmethod
     def _fmt_ptr_addr(ptr_reg: str, idx: int) -> str:
